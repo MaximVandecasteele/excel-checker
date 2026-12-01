@@ -208,8 +208,9 @@ def scoring_part_names(style_names: list[str]) -> list[str]:
     return [
         GLOBAL_SCORING_PARTS[0],
         GLOBAL_SCORING_PARTS[1],
+        GLOBAL_SCORING_PARTS[2],
         *(f"Stijl: {name}" for name in style_names),
-        *GLOBAL_SCORING_PARTS[2:],
+        *GLOBAL_SCORING_PARTS[3:],
     ]
 
 
@@ -528,8 +529,9 @@ def compare_documents(reference_path: Path, student_path: Path) -> ComparisonRes
     result.sections = {
         GLOBAL_SCORING_PARTS[0]: [],
         GLOBAL_SCORING_PARTS[1]: [],
+        GLOBAL_SCORING_PARTS[2]: [],
         **{f"Stijl: {name}": [] for name in reference_styles},
-        **{name: [] for name in GLOBAL_SCORING_PARTS[2:]},
+        **{name: [] for name in GLOBAL_SCORING_PARTS[3:]},
     }
     student_styles = _used_style_names(student, student_toc_paragraphs)
     reference_definitions = _style_definitions(reference, reference_styles)
@@ -541,7 +543,7 @@ def compare_documents(reference_path: Path, student_path: Path) -> ComparisonRes
         student_definition = student_definitions[style_name]
         if reference_definition is None or student_definition is None:
             _add(
-                result, section, "Stijldefinitie",
+                result, section, "Stijl aanwezig",
                 "ontbreekt" if reference_definition is None else "aanwezig",
                 "ontbreekt" if student_definition is None else "aanwezig",
             )
@@ -767,7 +769,14 @@ def _char_diff(expected: str, actual: str) -> str:
     return "".join(parts) or '<span class="space">∅</span>'
 
 
-def _finding_row(finding: Finding) -> str:
+def _finding_row(finding: Finding, show_expected_actual: bool = False) -> str:
+    if show_expected_actual:
+        item = finding.item.removeprefix("Stijldefinitie — ")
+        return (
+            "<tr><th>" + html.escape(item) + "</th>"
+            + "<td>" + html.escape(finding.expected) + "</td>"
+            + "<td>" + html.escape(finding.actual) + "</td></tr>"
+        )
     return (
         "<tr><th>" + html.escape(finding.item) + "</th><td>"
         + _char_diff(finding.expected, finding.actual)
@@ -859,18 +868,32 @@ def write_report(
                 finding for finding in findings
                 if finding.item.endswith(" — dubbele spaties")
             ]
+            is_style_definition = section.startswith("Stijl: ") and any(
+                finding.item == "Stijl aanwezig"
+                or finding.item.startswith("Stijldefinitie — ")
+                for finding in findings
+            )
+            show_expected_actual = is_style_definition or section in {
+                GLOBAL_SCORING_PARTS[0],
+                GLOBAL_SCORING_PARTS[1],
+            }
             lines: list[str] = []
             doubles_inserted = False
             for finding in findings:
-                if finding.item.endswith(" — dubbele spaties"):
+                if finding.item.endswith(" — dubbele spaties") and not show_expected_actual:
                     if not doubles_inserted:
                         lines.append(_double_spaces_row(duplicate_space_findings))
                         doubles_inserted = True
                     continue
-                lines.append(_finding_row(finding))
+                lines.append(_finding_row(finding, show_expected_actual=show_expected_actual))
+            thead = (
+                "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>"
+                if show_expected_actual
+                else "<thead><tr><th>Controle</th><th>Vergelijking (rood = model, groen = leerling)</th></tr></thead>"
+            )
             sections.append(
                 f"<section>{heading}<table>"
-                f"<thead><tr><th>Controle</th><th>Vergelijking (rood = model, groen = leerling)</th></tr></thead>"
+                f"{thead}"
                 f"<tbody>{''.join(lines)}</tbody></table></section>"
             )
         detail = "".join(sections)

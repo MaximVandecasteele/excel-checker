@@ -10,6 +10,8 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 
 from Word.word_checker import (
+    ComparisonResult,
+    Finding,
     _format_length,
     check_folder,
     compare_documents,
@@ -72,13 +74,40 @@ class WordCheckerTests(unittest.TestCase):
             [
                 "Document opschonen",
                 "Stijlen op juiste alinea's",
+                "Automatische nummering",
                 "Stijl: Standaard",
                 "Stijl: Kop 1",
-                "Automatische nummering",
                 "Inhoudsopgave",
                 "Pagina-eindes",
             ],
         )
+        self.assertLess(
+            names.index("Automatische nummering"),
+            names.index("Stijl: Standaard"),
+        )
+
+    def test_style_definition_differences_use_three_columns_without_prefix(self):
+        style_names = ["Titel", "Kop 1", "Kop 2", "Standaard"]
+        sections = {
+            f"Stijl: {name}": [
+                Finding("Stijldefinitie — Grootte", "12 pt", "14 pt")
+            ]
+            for name in style_names
+        }
+        result = ComparisonResult(self.student, sections=sections)
+
+        report = self.root / "style-report.html"
+        write_report(result, report)
+        content = report.read_text(encoding="utf-8")
+
+        self.assertEqual(
+            content.count(
+                "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>"
+            ),
+            len(style_names),
+        )
+        self.assertEqual(content.count("<th>Grootte</th>"), len(style_names))
+        self.assertNotIn("Stijldefinitie", content)
 
     def test_builtin_style_names_are_shown_in_dutch(self):
         document = Document()
@@ -176,7 +205,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertEqual(_format_length(0, "cm"), "0 cm")
         self.assertEqual(_format_length(12700, "pt"), "1 pt")
 
-    def test_double_spaces_are_grouped_and_locations_expand_on_demand(self):
+    def test_double_spaces_are_shown_in_expected_and_actual_columns(self):
         self._make_document(self.student, text="Een  voorbeeld  tekst.")
         result = compare_documents(self.reference, self.student)
         findings = result.sections["Document opschonen"]
@@ -188,12 +217,45 @@ class WordCheckerTests(unittest.TestCase):
         report = self.root / "report.html"
         write_report(result, report)
         content = report.read_text(encoding="utf-8")
-        self.assertIn("<th>Dubbele spaties (1 alinea)</th>", content)
+        cleanup_section = content[
+            content.index("<section><h2>Document opschonen"):
+            content.index("</section>", content.index("<section><h2>Document opschonen"))
+        ]
         self.assertIn(
-            "<summary>Toon de plaatsen met dubbele spaties</summary>",
-            content,
+            "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>",
+            cleanup_section,
         )
-        self.assertIn("Een<mark>  </mark>voorbeeld<mark>  </mark>tekst.", content)
+        self.assertIn("<th>Alinea 1 — dubbele spaties</th>", cleanup_section)
+        self.assertIn("<td>Een voorbeeld.</td>", cleanup_section)
+        self.assertIn("<td>Een  voorbeeld  tekst.</td>", cleanup_section)
+        self.assertNotIn("<del>", cleanup_section)
+        self.assertNotIn("<ins>", cleanup_section)
+
+    def test_correct_paragraph_styles_use_expected_and_actual_columns(self):
+        result = ComparisonResult(
+            self.student,
+            sections={
+                "Stijlen op juiste alinea's": [
+                    Finding("Alinea 1 — toegepaste stijl", "Kop 1", "Standaard")
+                ]
+            },
+        )
+        report = self.root / "style-assignment-report.html"
+        write_report(result, report)
+        content = report.read_text(encoding="utf-8")
+        style_section = content[
+            content.index("<section><h2>Stijlen op juiste alinea&#x27;s"):
+            content.index("</section>", content.index("<section><h2>Stijlen op juiste alinea&#x27;s"))
+        ]
+
+        self.assertIn(
+            "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>",
+            style_section,
+        )
+        self.assertIn("<th>Alinea 1 — toegepaste stijl</th>", style_section)
+        self.assertIn("<td>Kop 1</td><td>Standaard</td>", style_section)
+        self.assertNotIn("<del>", style_section)
+        self.assertNotIn("<ins>", style_section)
 
     def test_scores_are_shown_in_their_report_sections(self):
         self._make_document(self.student)
