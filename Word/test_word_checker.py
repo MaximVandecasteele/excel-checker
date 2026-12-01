@@ -64,7 +64,11 @@ class WordCheckerTests(unittest.TestCase):
             content.index("Document opschonen"),
             content.index("Stijl: Standaard"),
         )
-        self.assertIn("Model: afwezig; leerling: afwezig;", content)
+        self.assertIn(
+            "Inhoudsopgave op basis van kopstijlen 1 en 2 (optioneel 3): "
+            "model nee, leerling nee.",
+            content,
+        )
         self.assertIn('data-auto-award="true"', content)
 
     def test_document_cleanup_is_first_in_points_distribution(self):
@@ -157,7 +161,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertIn("Alinea 1 — tekenverschil", items)
         cleanup_items = [finding.item for finding in result.sections["Document opschonen"]]
         self.assertIn("Alinea 1 — dubbele spaties", cleanup_items)
-        self.assertIn("Lege alinea's", cleanup_items)
+        self.assertIn("Alinea 2 — lege alinea", cleanup_items)
 
     def test_cleanup_differences_do_not_reduce_style_scores(self):
         reference = Document()
@@ -175,7 +179,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertTrue(result.sections["Stijl: Standaard"] == [])
         self.assertEqual(
             [finding.item for finding in result.sections["Document opschonen"]],
-            ["Lege alinea's", "Alinea 1 — dubbele spaties"],
+            ["Alinea 2 — lege alinea", "Alinea 1 — dubbele spaties"],
         )
 
     def test_compares_style_definitions_and_style_application(self):
@@ -205,13 +209,20 @@ class WordCheckerTests(unittest.TestCase):
         self.assertEqual(_format_length(0, "cm"), "0 cm")
         self.assertEqual(_format_length(12700, "pt"), "1 pt")
 
-    def test_double_spaces_are_shown_in_expected_and_actual_columns(self):
+    def test_cleanup_report_shows_only_locations_and_counts(self):
         self._make_document(self.student, text="Een  voorbeeld  tekst.")
+        student = Document(self.student)
+        student.add_paragraph("")
+        student.save(self.student)
         result = compare_documents(self.reference, self.student)
         findings = result.sections["Document opschonen"]
         self.assertEqual(
             [finding.item for finding in findings],
-            ["Alinea 1 — dubbele spaties"],
+            ["Alinea 2 — lege alinea", "Alinea 1 — dubbele spaties"],
+        )
+        self.assertEqual(
+            [(finding.expected, finding.actual) for finding in findings],
+            [("0", "1"), ("0", "2")],
         )
 
         report = self.root / "report.html"
@@ -221,22 +232,24 @@ class WordCheckerTests(unittest.TestCase):
             content.index("<section><h2>Document opschonen"):
             content.index("</section>", content.index("<section><h2>Document opschonen"))
         ]
-        self.assertIn(
-            "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>",
-            cleanup_section,
-        )
-        self.assertIn("<th>Alinea 1 — dubbele spaties</th>", cleanup_section)
-        self.assertIn("<td>Een voorbeeld.</td>", cleanup_section)
-        self.assertIn("<td>Een  voorbeeld  tekst.</td>", cleanup_section)
+        self.assertIn("Dubbele spaties (2 keer vergeten)", cleanup_section)
+        self.assertIn("Alinea 1</strong></li>", cleanup_section)
+        self.assertIn("Lege alinea&#x27;s (1 keer vergeten)", cleanup_section)
+        self.assertIn("Alinea 2</strong></li>", cleanup_section)
+        self.assertNotIn("Verwacht", cleanup_section)
+        self.assertNotIn("Werkelijk", cleanup_section)
+        self.assertNotIn("Een  voorbeeld", cleanup_section)
         self.assertNotIn("<del>", cleanup_section)
         self.assertNotIn("<ins>", cleanup_section)
 
-    def test_correct_paragraph_styles_use_expected_and_actual_columns(self):
+    def test_wrong_paragraph_styles_show_both_styles_and_stacked_locations(self):
         result = ComparisonResult(
             self.student,
             sections={
                 "Stijlen op juiste alinea's": [
-                    Finding("Alinea 1 — toegepaste stijl", "Kop 1", "Standaard")
+                    Finding("Alinea 1 — toegepaste stijl", "Kop 1", "Standaard"),
+                    Finding("Alinea 2 — toegepaste stijl", "Kop 1", "Standaard"),
+                    Finding("Alinea 3 — toegepaste stijl", "Kop 2", "Standaard"),
                 ]
             },
         )
@@ -249,13 +262,21 @@ class WordCheckerTests(unittest.TestCase):
         ]
 
         self.assertIn(
-            "<thead><tr><th>Onderdeel</th><th>Verwacht</th><th>Werkelijk</th></tr></thead>",
+            "<thead><tr><th>Verwacht</th><th>Werkelijk</th><th>Alinea's</th></tr></thead>",
             style_section,
         )
-        self.assertIn("<th>Alinea 1 — toegepaste stijl</th>", style_section)
-        self.assertIn("<td>Kop 1</td><td>Standaard</td>", style_section)
-        self.assertNotIn("<del>", style_section)
-        self.assertNotIn("<ins>", style_section)
+        self.assertIn(
+            "<td>Kop 1</td><td>Standaard</td><td>"
+            '<div class="columns"><ul><li>Alinea 1</li><li>Alinea 2</li></ul></div></td>',
+            style_section,
+        )
+        self.assertIn(
+            '<td>Kop 2</td><td>Standaard</td><td><div class="columns"><ul><li>Alinea 3</li></ul></div></td>',
+            style_section,
+        )
+        self.assertIn("<li>Alinea 1</li>", style_section)
+        self.assertIn("<li>Alinea 2</li>", style_section)
+        self.assertIn("<li>Alinea 3</li>", style_section)
 
     def test_scores_are_shown_in_their_report_sections(self):
         self._make_document(self.student)
@@ -278,7 +299,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertIn('data-maximum="2"', cleanup_section)
         self.assertIn('data-maximum="3"', style_section)
 
-    def test_title_style_hints_must_be_removed_during_cleanup(self):
+    def test_title_style_hints_are_grouped_in_cleanup_report(self):
         reference = Document()
         reference.add_paragraph("Titel van document (1)", style="Heading 1")
         reference.add_paragraph("Tweede titel (2)", style="Heading 2")
@@ -293,11 +314,30 @@ class WordCheckerTests(unittest.TestCase):
         cleanup_findings = result.sections["Document opschonen"]
         self.assertEqual(
             [(finding.expected, finding.actual) for finding in cleanup_findings],
-            [("(2)", "stijlaanwijzing (2) is niet verwijderd")],
+            [("(2)", "1")],
         )
         self.assertEqual(result.sections["Stijl: Kop 1"], [])
         self.assertEqual(result.sections["Stijl: Kop 2"], [])
         self.assertEqual(result.sections["Stijlen op juiste alinea's"], [])
+
+        student = Document()
+        student.add_paragraph("Titel van document (1)", style="Heading 1")
+        student.add_paragraph("Tweede titel (2)", style="Heading 2")
+        student.save(self.student)
+        result = compare_documents(self.reference, self.student)
+        cleanup_findings = result.sections["Document opschonen"]
+        report = self.root / "style-hints-report.html"
+        write_report(result, report)
+        content = report.read_text(encoding="utf-8")
+        cleanup_section = content[
+            content.index("<section><h2>Document opschonen"):
+            content.index("</section>", content.index("<section><h2>Document opschonen"))
+        ]
+        self.assertEqual(len(cleanup_findings), 2)
+        self.assertIn("Stijlaanwijzingen (2 keer vergeten)", cleanup_section)
+        self.assertIn("Alinea 1</strong> (1)</li>", cleanup_section)
+        self.assertIn("Alinea 2</strong> (2)</li>", cleanup_section)
+        self.assertNotIn("stijlaanwijzing (2) is niet verwijderd", cleanup_section)
 
     def test_style_assignment_is_reported_in_its_own_scoring_category(self):
         reference = Document()
@@ -313,7 +353,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertEqual(result.sections["Stijlen op juiste alinea's"][0].actual, "Standaard")
         self.assertEqual(result.sections["Stijl: Kop 1"], [])
 
-    def test_compares_page_breaks_and_auto_numbering(self):
+    def test_ignores_page_breaks_outside_toc_and_numbering_outside_headings(self):
         reference_doc = Document()
         reference_doc.add_paragraph("First")
         reference_doc.add_paragraph("Second").runs[0].add_break(WD_BREAK.PAGE)
@@ -328,23 +368,122 @@ class WordCheckerTests(unittest.TestCase):
 
         result = compare_documents(self.reference, self.student)
         self.assertIn("Pagina-eindes", result.sections)
+        self.assertEqual(result.sections["Pagina-eindes"], [])
+        self.assertEqual(
+            result.summaries["Pagina-eindes"],
+            "Handmatige pagina-eindes rond inhoudsopgave: model vóór nee, na nee; "
+            "leerling vóór nee, na nee.",
+        )
         self.assertIn("Automatische nummering", result.sections)
+        self.assertEqual(result.sections["Automatische nummering"], [])
+        self.assertEqual(
+            result.summaries["Automatische nummering"],
+            "Meer-niveaunummering op kopstijlen: model nee, leerling nee.",
+        )
+
+    def test_single_heading_style_numbering_is_not_a_multilevel_list(self):
+        reference = Document()
+        reference.add_paragraph("Titel", style="Heading 1")
+        reference.save(self.reference)
+
+        student = Document()
+        student.add_paragraph("Titel", style="Heading 1")
+        heading_style = student.styles["Heading 1"]
+        numbering = heading_style._element.get_or_add_pPr().get_or_add_numPr()
+        numbering.get_or_add_numId().val = 1
+        student.save(self.student)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(result.sections["Automatische nummering"], [])
+        self.assertEqual(
+            result.summaries["Automatische nummering"],
+            "Meer-niveaunummering op kopstijlen: model nee, leerling nee.",
+        )
+
+    def test_detects_multilevel_numbering_linked_to_heading_styles(self):
+        def add_heading_numbering(document, levels):
+            numbering = document.part.numbering_part.element
+            abstract_ids = [
+                int(item.get(qn("w:abstractNumId")))
+                for item in numbering.findall(qn("w:abstractNum"))
+            ]
+            abstract_id = max(abstract_ids, default=0) + 1
+            abstract = OxmlElement("w:abstractNum")
+            abstract.set(qn("w:abstractNumId"), str(abstract_id))
+            multilevel = OxmlElement("w:multiLevelType")
+            multilevel.set(qn("w:val"), "multilevel")
+            abstract.append(multilevel)
+
+            for level, style_id, label in levels:
+                definition = OxmlElement("w:lvl")
+                definition.set(qn("w:ilvl"), str(level))
+                number_format = OxmlElement("w:numFmt")
+                number_format.set(qn("w:val"), "decimal")
+                text = OxmlElement("w:lvlText")
+                text.set(qn("w:val"), label)
+                paragraph_style = OxmlElement("w:pStyle")
+                paragraph_style.set(qn("w:val"), style_id)
+                definition.extend((start := OxmlElement("w:start"), number_format,
+                                  text, paragraph_style))
+                start.set(qn("w:val"), "1")
+                abstract.append(definition)
+            numbering.append(abstract)
+
+            number_ids = [
+                int(item.get(qn("w:numId")))
+                for item in numbering.findall(qn("w:num"))
+            ]
+            number_id = max(number_ids, default=0) + 1
+            number = OxmlElement("w:num")
+            number.set(qn("w:numId"), str(number_id))
+            abstract_reference = OxmlElement("w:abstractNumId")
+            abstract_reference.set(qn("w:val"), str(abstract_id))
+            number.append(abstract_reference)
+            numbering.append(number)
+
+            for level, style_id, _label in levels:
+                style = next(
+                    style for style in document.styles if style.style_id == style_id
+                )
+                num_properties = style._element.get_or_add_pPr().get_or_add_numPr()
+                num_properties.get_or_add_ilvl().val = level
+                num_properties.get_or_add_numId().val = number_id
+
+        reference = Document()
+        add_heading_numbering(
+            reference,
+            [
+                (0, "Heading1", "%1"),
+                (1, "Heading2", "%1.%2"),
+                (2, "Heading3", "%1.%2.%3"),
+            ],
+        )
+        reference.save(self.reference)
+        student = Document()
+        student.save(self.student)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(
+            [(finding.expected, finding.actual)
+             for finding in result.sections["Automatische nummering"]],
+            [("ja", "nee")],
+        )
 
     def test_detects_generated_table_of_contents_field(self):
         reference_doc = Document()
         paragraph = reference_doc.add_paragraph()
-        instruction = paragraph.add_run()._r
-        instruction.addnext(OxmlElement("w:instrText"))
-        instruction.getnext().text = " TOC \\o \"1-3\" "
+        toc = OxmlElement("w:fldSimple")
+        toc.set(qn("w:instr"), ' TOC \\o "1-3" ')
+        paragraph._p.append(toc)
         reference_doc.save(self.reference)
         self._make_document(self.student)
         result = compare_documents(self.reference, self.student)
         self.assertEqual(
             result.sections["Inhoudsopgave"][0].expected,
-            "aanwezig",
+            "ja",
         )
 
-    def test_compares_toc_entries_and_ignores_toc_style_differences(self):
+    def test_toc_check_ignores_entries_and_toc_style_differences(self):
         def add_toc(path, entries, font_size):
             document = Document()
             document.add_paragraph("Documenttitel", style="Heading 1")
@@ -373,8 +512,7 @@ class WordCheckerTests(unittest.TestCase):
         result = compare_documents(self.reference, self.student)
 
         toc_findings = result.sections["Inhoudsopgave"]
-        self.assertIn("Titel ontbreekt", [finding.item for finding in toc_findings])
-        self.assertIn("Extra titel", [finding.item for finding in toc_findings])
+        self.assertEqual(toc_findings, [])
         self.assertNotIn("Stijl: Inhoudsopgave 1", result.sections)
         self.assertNotIn(
             "Stijl: Inhoudsopgave 1",
@@ -383,6 +521,55 @@ class WordCheckerTests(unittest.TestCase):
         self.assertNotIn("tekenverschil", [
             finding.item for findings in result.sections.values() for finding in findings
         ])
+
+    def test_toc_page_break_check_only_checks_manual_breaks_around_toc(self):
+        def make_document(path, before_break, after_break):
+            document = Document()
+            before = document.add_paragraph("Before")
+            if before_break:
+                before.runs[0].add_break(WD_BREAK.PAGE)
+            toc_paragraph = document.add_paragraph()
+            toc = OxmlElement("w:fldSimple")
+            toc.set(qn("w:instr"), ' TOC \\o "1-2" ')
+            run = OxmlElement("w:r")
+            text = OxmlElement("w:t")
+            text.text = "Generated contents"
+            run.append(text)
+            toc.append(run)
+            toc_paragraph._p.append(toc)
+            after = document.add_paragraph()
+            if after_break:
+                after.add_run().add_break(WD_BREAK.PAGE)
+            after.add_run("After")
+            document.save(path)
+
+        make_document(self.reference, True, True)
+        make_document(self.student, False, False)
+        result = compare_documents(self.reference, self.student)
+
+        self.assertEqual(
+            [finding.item for finding in result.sections["Pagina-eindes"]],
+            [
+                "Handmatig pagina-einde vóór de inhoudsopgave",
+                "Handmatig pagina-einde na de inhoudsopgave",
+            ],
+        )
+        self.assertTrue(result.sections["Inhoudsopgave"] == [])
+
+    def test_toc_can_use_explicit_heading_style_mappings(self):
+        reference = Document()
+        paragraph = reference.add_paragraph()
+        toc = OxmlElement("w:fldSimple")
+        toc.set(
+            qn("w:instr"),
+            ' TOC \\t "Heading 1,1,Heading 2,2,Heading 3,3" ',
+        )
+        paragraph._p.append(toc)
+        reference.save(self.reference)
+        self._make_document(self.student)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(result.sections["Inhoudsopgave"][0].expected, "ja")
 
     def test_check_folder_writes_reports_for_docx_files(self):
         students = self.root / "students"

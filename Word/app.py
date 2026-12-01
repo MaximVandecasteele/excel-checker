@@ -4,6 +4,7 @@ import math
 import queue
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -234,7 +235,11 @@ class WordCheckerApp:
             reports = check_folder(reference, students, output, scoring, filename_filter)
             self.messages.put(("done", (reports, output)))
         except Exception as exc:
-            self.messages.put(("error", str(exc)))
+            details = traceback.format_exc()
+            self.messages.put((
+                "error",
+                f"{type(exc).__name__}: {exc or '(geen tekst)'}\n\n{details}",
+            ))
 
     def _start_report_server(self) -> None:
         output = Path(self.output.get())
@@ -303,7 +308,7 @@ class WordCheckerApp:
             )
         elif kind == "error":
             self.status.set("Het vergelijken is niet gelukt.")
-            messagebox.showerror("Fout bij vergelijken", str(payload))
+            self._show_comparison_error(str(payload))
         elif kind == "pdf_done":
             self.progress.stop()
             self.pdf_button.configure(state="normal")
@@ -317,6 +322,35 @@ class WordCheckerApp:
             self.report_server_thread = None
             self.server_button.configure(state="normal")
         self.root.after(100, self._poll_messages)
+
+    def _show_comparison_error(self, error: str) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Fout bij vergelijken")
+        dialog.geometry("800x500")
+        dialog.minsize(600, 350)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+
+        ttk.Label(
+            dialog,
+            text="Het vergelijken is mislukt. Foutmelding:",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 6))
+
+        error_text = tk.Text(dialog, wrap="word", padx=8, pady=8)
+        scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=error_text.yview)
+        error_text.configure(yscrollcommand=scrollbar.set)
+        error_text.insert("1.0", error)
+        error_text.configure(state="disabled")
+        error_text.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=4)
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 12), pady=4)
+
+        ttk.Button(dialog, text="Sluiten", command=dialog.destroy).grid(
+            row=2, column=0, columnspan=2, sticky="e", padx=12, pady=12,
+        )
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.focus_set()
 
     def _close(self) -> None:
         if self.report_server is not None:
