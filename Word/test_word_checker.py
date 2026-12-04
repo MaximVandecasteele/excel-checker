@@ -83,6 +83,9 @@ class WordCheckerTests(unittest.TestCase):
                 "Stijl: Kop 1",
                 "Inhoudsopgave",
                 "Pagina-eindes",
+                "Directe alinearanden",
+                "Tabelranden",
+                "Kop- en voetteksten",
             ],
         )
         self.assertLess(
@@ -353,7 +356,7 @@ class WordCheckerTests(unittest.TestCase):
         self.assertEqual(result.sections["Stijlen op juiste alinea's"][0].actual, "Standaard")
         self.assertEqual(result.sections["Stijl: Kop 1"], [])
 
-    def test_ignores_page_breaks_outside_toc_and_numbering_outside_headings(self):
+    def test_reports_page_breaks_outside_toc_and_ignores_other_numbering(self):
         reference_doc = Document()
         reference_doc.add_paragraph("First")
         reference_doc.add_paragraph("Second").runs[0].add_break(WD_BREAK.PAGE)
@@ -368,7 +371,10 @@ class WordCheckerTests(unittest.TestCase):
 
         result = compare_documents(self.reference, self.student)
         self.assertIn("Pagina-eindes", result.sections)
-        self.assertEqual(result.sections["Pagina-eindes"], [])
+        self.assertEqual(
+            result.sections["Pagina-eindes"],
+            [Finding("Overige handmatige pagina-eindes", "Alinea 2", "geen")],
+        )
         self.assertEqual(
             result.summaries["Pagina-eindes"],
             "Handmatige pagina-eindes rond inhoudsopgave: model vóór nee, na nee; "
@@ -522,7 +528,7 @@ class WordCheckerTests(unittest.TestCase):
             finding.item for findings in result.sections.values() for finding in findings
         ])
 
-    def test_toc_page_break_check_only_checks_manual_breaks_around_toc(self):
+    def test_toc_page_break_check_excludes_recognized_breaks_from_other_locations(self):
         def make_document(path, before_break, after_break):
             document = Document()
             before = document.add_paragraph("Before")
@@ -555,6 +561,113 @@ class WordCheckerTests(unittest.TestCase):
             ],
         )
         self.assertTrue(result.sections["Inhoudsopgave"] == [])
+        self.assertEqual(result.other_page_breaks, ("geen", "geen"))
+
+    def test_other_page_breaks_are_shown_in_report_and_affect_score(self):
+        reference = Document()
+        reference.add_paragraph("Eerste")
+        reference.add_paragraph("Tweede")
+        reference.add_paragraph("Derde")
+        reference.save(self.reference)
+        student = Document()
+        student.add_paragraph("Eerste").runs[0].add_break(WD_BREAK.PAGE)
+        student.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+        student.add_paragraph("Tweede")
+        student.add_paragraph("Derde").runs[0].add_break(WD_BREAK.PAGE)
+        student.save(self.student)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(
+            result.sections["Pagina-eindes"],
+            [Finding("Overige handmatige pagina-eindes", "geen", "Alinea 1, Alinea 2, Alinea 4")],
+        )
+        report = self.root / "page-breaks.html"
+        write_report(result, report, {"Pagina-eindes": 2})
+        content = report.read_text(encoding="utf-8")
+        self.assertIn(
+            "<th>Overige handmatige pagina-eindes</th>"
+            "<td>geen</td><td>Alinea 1, Alinea 2, Alinea 4</td>",
+            content,
+        )
+        self.assertNotIn('data-auto-award="true"', content)
+
+    def test_matching_other_page_breaks_remain_visible_without_penalty(self):
+        for path, extra in ((self.reference, False), (self.student, True)):
+            document = Document()
+            if extra:
+                document.add_paragraph("Extra")
+            document.add_paragraph("Tekst").runs[0].add_break(WD_BREAK.PAGE)
+            document.save(path)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(result.sections["Pagina-eindes"], [])
+        self.assertEqual(result.other_page_breaks, ("Alinea 1", "Alinea 2"))
+        report = self.root / "matching-page-breaks.html"
+        write_report(result, report, {"Pagina-eindes": 2})
+        content = report.read_text(encoding="utf-8")
+        self.assertIn(
+            "<th>Overige handmatige pagina-eindes</th>"
+            "<td>Alinea 1</td><td>Alinea 2</td>",
+            content,
+        )
+        self.assertIn('data-auto-award="true"', content)
+
+    def test_additional_break_in_toc_boundary_paragraph_is_not_hidden(self):
+        for path, extra in ((self.reference, False), (self.student, True)):
+            document = Document()
+            before = document.add_paragraph("Voor")
+            before.runs[0].add_break(WD_BREAK.PAGE)
+            if extra:
+                before.runs[0].add_break(WD_BREAK.PAGE)
+            paragraph = document.add_paragraph()
+            toc = OxmlElement("w:fldSimple")
+            toc.set(qn("w:instr"), ' TOC \\o "1-2" ')
+            paragraph._p.append(toc)
+            document.add_paragraph("Na").runs[0].add_break(WD_BREAK.PAGE)
+            document.save(path)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(
+            result.sections["Pagina-eindes"],
+            [Finding("Overige handmatige pagina-eindes", "geen", "Alinea 1")],
+        )
+
+    def test_multiple_breaks_and_table_paragraphs_are_distinguishable(self):
+        for path, count in ((self.reference, 1), (self.student, 2)):
+            document = Document()
+            document.add_paragraph("Inleiding")
+            paragraph = document.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0]
+            run = paragraph.add_run("Tabel")
+            for _ in range(count):
+                run.add_break(WD_BREAK.PAGE)
+            run.add_break(WD_BREAK.LINE)
+            document.save(path)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(
+            result.sections["Pagina-eindes"],
+            [Finding(
+                "Overige handmatige pagina-eindes",
+                "Alinea 2", "Alinea 2 (2 pagina-eindes)",
+            )],
+        )
+
+    def test_two_breaks_in_single_toc_paragraph_are_not_reported_as_other(self):
+        for path in (self.reference, self.student):
+            document = Document()
+            paragraph = document.add_paragraph()
+            run = paragraph.add_run()
+            run.add_break(WD_BREAK.PAGE)
+            run.add_break(WD_BREAK.PAGE)
+            toc = OxmlElement("w:fldSimple")
+            toc.set(qn("w:instr"), ' TOC \\o "1-2" ')
+            paragraph._p.append(toc)
+            document.save(path)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(result.sections["Pagina-eindes"], [])
+        self.assertEqual(result.other_page_breaks, ("geen", "geen"))
+        self.assertIn("model vóór ja, na ja; leerling vóór ja, na ja", result.summaries["Pagina-eindes"])
 
     def test_toc_can_use_explicit_heading_style_mappings(self):
         reference = Document()

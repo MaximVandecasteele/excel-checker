@@ -25,6 +25,7 @@ class WordCheckerApp:
         self.root.geometry("860x760")
         self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
         self.report_server = None
+        self.report_server_folder: Path | None = None
         self.report_server_thread: threading.Thread | None = None
         self.reference = tk.StringVar()
         self.students = tk.StringVar()
@@ -104,7 +105,7 @@ class WordCheckerApp:
         ttk.Label(frame, textvariable=self.status, wraplength=700).pack(anchor="w")
         ttk.Label(
             frame,
-            text="Controleert tekens en witruimte, gebruikte stijlen en stijldefinities, automatische nummering, inhoudsopgave en pagina-eindes.",
+            text="Controleert tekens en witruimte, stijlen, nummering, inhoudsopgave, pagina-eindes en randen.",
             wraplength=700,
             foreground="#555",
         ).pack(anchor="w", pady=(10, 0))
@@ -160,8 +161,14 @@ class WordCheckerApp:
     def _choose_students(self) -> None:
         path = filedialog.askdirectory(title="Kies de map met leerlingbestanden")
         if path:
+            previous = self.students.get().strip()
+            old_default = Path(previous) / "Word_Checker_rapporten" if previous else None
+            current_output = self.output.get().strip()
             self.students.set(path)
-            if not self.output.get():
+            if not current_output or (
+                old_default is not None
+                and Path(current_output).resolve() == old_default.resolve()
+            ):
                 self.output.set(str(Path(path) / "Word_Checker_rapporten"))
 
     def _choose_output(self) -> None:
@@ -214,7 +221,22 @@ class WordCheckerApp:
         except Exception as exc:
             messagebox.showerror("Modeloplossing niet leesbaar", str(exc))
             return
+        if output.is_dir() and find_html_reports(output) and not messagebox.askyesno(
+            "Bestaande rapporten",
+            "De rapportmap bevat al HTML-rapporten. Rapporten met dezelfde naam "
+            "kunnen worden overschreven, inclusief ingevulde scores. Andere bestaande "
+            "rapporten blijven in de map staan. Doorgaan?",
+        ):
+            return
+        if self.report_server is not None and not messagebox.askyesno(
+            "Rapportviewer sluiten",
+            "De huidige rapportviewer wordt gesloten om een nieuwe vergelijking te starten. "
+            "Controleer eerst of alle scores zijn opgeslagen. Doorgaan?",
+        ):
+            return
+        self._stop_report_server()
         self.run_button.configure(state="disabled")
+        self.server_button.configure(state="disabled")
         self.progress.start(12)
         self.status.set("Bestanden worden vergeleken...")
         threading.Thread(
@@ -246,23 +268,29 @@ class WordCheckerApp:
         if not output.is_dir() or not find_html_reports(output):
             messagebox.showerror("Geen rapporten", "Maak eerst rapporten aan met 'Start vergelijken'.")
             return
-        if self.report_server is not None:
+        if self.report_server is not None and self.report_server_folder == output.resolve():
             address = f"http://127.0.0.1:{self.report_server.server_port}/"
             webbrowser.open(address)
             return
+        if self.report_server is not None and not messagebox.askyesno(
+            "Rapportviewer wisselen",
+            "De huidige rapportviewer wordt gesloten om de nieuwe rapportmap te openen. "
+            "Controleer eerst of alle scores zijn opgeslagen. Doorgaan?",
+        ):
+            return
+        self._stop_report_server()
         try:
-            self.report_server = make_report_server(
-                output, on_shutdown=lambda: self.messages.put(("server_stopped", None))
+            server = make_report_server(
+                output, on_shutdown=lambda: self.messages.put(("server_stopped", server))
             )
         except OSError as exc:
             messagebox.showerror("Server niet beschikbaar", str(exc))
             return
-        self.report_server_thread = threading.Thread(
-            target=self.report_server.serve_forever, daemon=True
-        )
+        self.report_server = server
+        self.report_server_folder = output.resolve()
+        self.report_server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         self.report_server_thread.start()
         address = f"http://127.0.0.1:{self.report_server.server_port}/"
-        self.server_button.configure(state="disabled")
         self.status.set(f"Rapportserver actief:\n{address}")
         if not webbrowser.open(address):
             messagebox.showinfo("Rapportserver actief", f"Open dit adres in je browser:\n{address}")
@@ -300,6 +328,7 @@ class WordCheckerApp:
         if kind in {"done", "error"}:
             self.progress.stop()
             self.run_button.configure(state="normal")
+            self.server_button.configure(state="normal")
         if kind == "done":
             reports, output = payload
             self.status.set(
@@ -318,9 +347,10 @@ class WordCheckerApp:
             self.pdf_button.configure(state="normal")
             messagebox.showerror("Fout bij PDF-export", str(payload))
         elif kind == "server_stopped":
-            self.report_server = None
-            self.report_server_thread = None
-            self.server_button.configure(state="normal")
+            if self.report_server is payload:
+                self.report_server = None
+                self.report_server_folder = None
+                self.report_server_thread = None
         self.root.after(100, self._poll_messages)
 
     def _show_comparison_error(self, error: str) -> None:
@@ -352,10 +382,16 @@ class WordCheckerApp:
         dialog.grab_set()
         dialog.focus_set()
 
-    def _close(self) -> None:
+    def _stop_report_server(self) -> None:
         if self.report_server is not None:
             self.report_server.shutdown()
             self.report_server.server_close()
+            self.report_server = None
+            self.report_server_folder = None
+            self.report_server_thread = None
+
+    def _close(self) -> None:
+        self._stop_report_server()
         self.root.destroy()
 
 

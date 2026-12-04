@@ -15,6 +15,8 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
 from Shared.document_workflow import review_folder
+from Word.border_checker import compare_borders, paragraph_style_border_settings, story_elements
+from Word.header_footer_checker import compare_header_footers
 
 
 GLOBAL_SCORING_PARTS = (
@@ -23,6 +25,9 @@ GLOBAL_SCORING_PARTS = (
     "Automatische nummering",
     "Inhoudsopgave",
     "Pagina-eindes",
+    "Directe alinearanden",
+    "Tabelranden",
+    "Kop- en voetteksten",
 )
 
 _DUTCH_BUILTIN_STYLE_NAMES = {
@@ -84,6 +89,7 @@ class ComparisonResult:
     student_file: Path
     sections: dict[str, list[Finding]] = field(default_factory=dict)
     summaries: dict[str, str] = field(default_factory=dict)
+    other_page_breaks: tuple[str, str] | None = None
     error: str | None = None
 
     @property
@@ -226,6 +232,44 @@ def _toc_page_breaks(
     return before, after
 
 
+def _other_page_break_counts(
+    paragraphs: list[Paragraph], toc_paragraphs: set[int]
+) -> list[int]:
+    counts = [
+        sum(
+            1 for element in paragraph._p.iter(qn("w:br"))
+            if element.get(qn("w:type")) == "page"
+        )
+        for paragraph in paragraphs
+    ]
+    if not toc_paragraphs:
+        return counts
+
+    first, last = min(toc_paragraphs), max(toc_paragraphs)
+    original = counts.copy()
+    before, after = _toc_page_breaks(paragraphs, toc_paragraphs)
+    if before:
+        for index in (first - 2, first - 1, first):
+            if 0 <= index < len(counts) and counts[index]:
+                counts[index] -= 1
+                break
+    if after:
+        for index in (last + 1, last + 2, last):
+            if (0 <= index < len(counts) and counts[index]
+                    and (index != last or original[index] > (1 if first == last else 0))):
+                counts[index] -= 1
+                break
+    return counts
+
+
+def _page_break_locations(counts: list[int]) -> str:
+    locations = [
+        f"Alinea {index + 1}" + (f" ({count} pagina-eindes)" if count > 1 else "")
+        for index, count in enumerate(counts) if count
+    ]
+    return ", ".join(locations) if locations else "geen"
+
+
 def _style_sort_key(name: str) -> tuple[int, int]:
     priority = {
         "Titel": 0,
@@ -250,6 +294,13 @@ def _used_style_names(
             if run._r.rPr is not None and run._r.rPr.rStyle is not None
         ]
         for name in [_style_name(paragraph.style), *run_style_names]:
+            if name not in names:
+                names.append(name)
+    for location, element in story_elements(document).items():
+        if location == "Document":
+            continue
+        for paragraph_element in element.iter(qn("w:p")):
+            name = _style_name(Paragraph(paragraph_element, document).style)
             if name not in names:
                 names.append(name)
     if not names and not excluded_paragraphs:
@@ -517,6 +568,7 @@ def _style_settings(
             "Zwevende regels voorkomen": paragraph.widow_control,
             "Tabstops": ", ".join(tabs) if tabs else None,
         })
+        settings.update(paragraph_style_border_settings(style))
     base_style = style.base_style
     settings["Gebaseerd op"] = _style_name(base_style) if base_style else "Geen"
     if base_style is not None:
@@ -612,6 +664,15 @@ def compare_documents(reference_path: Path, student_path: Path) -> ComparisonRes
                 result, f"Stijl: {style_name}", "Extra stijl gebruikt",
                 "niet gebruikt in model", "gebruikt in leerlingbestand",
             )
+
+    for section, location, expected, actual in compare_borders(reference, student):
+        _add(result, section, f"Rand — {location}", expected, actual)
+        if location.startswith("Sectie "):
+            _add(result, "Kop- en voetteksten", f"Rand — {location}", expected, actual)
+    for location, expected, actual in compare_header_footers(
+        reference, student, _style_settings, _style_name
+    ):
+        _add(result, "Kop- en voetteksten", location, expected, actual)
 
     reference_content = [
         paragraph for index, paragraph in enumerate(reference_paragraphs)
@@ -759,6 +820,39 @@ def compare_documents(reference_path: Path, student_path: Path) -> ComparisonRes
                 "ja" if actual else "nee",
             )
 
+    reference_other_breaks = _other_page_break_counts(
+        reference_paragraphs, reference_toc_paragraphs
+    )
+    student_other_breaks = _other_page_break_counts(
+        student_paragraphs, student_toc_paragraphs
+    )
+    result.other_page_breaks = (
+        _page_break_locations(reference_other_breaks),
+        _page_break_locations(student_other_breaks),
+    )
+    # Lijn ook lege alinea's uit: een pagina-einde kan in een lege alinea staan.
+    other_breaks_differ = False
+    for _, start_ref, end_ref, start_stu, end_stu in difflib.SequenceMatcher(
+        a=[_alignment_key(p) for p in reference_paragraphs],
+        b=[_alignment_key(p) for p in student_paragraphs],
+        autojunk=False,
+    ).get_opcodes():
+        reference_counts = reference_other_breaks[start_ref:end_ref]
+        student_counts = student_other_breaks[start_stu:end_stu]
+        for offset in range(max(len(reference_counts), len(student_counts))):
+            expected = reference_counts[offset] if offset < len(reference_counts) else 0
+            actual = student_counts[offset] if offset < len(student_counts) else 0
+            if expected != actual:
+                other_breaks_differ = True
+                break
+        if other_breaks_differ:
+            break
+    if other_breaks_differ:
+        _add(
+            result, "Pagina-eindes", "Overige handmatige pagina-eindes",
+            *result.other_page_breaks,
+        )
+
     reference_numbering = _has_multilevel_heading_numbering(reference)
     student_numbering = _has_multilevel_heading_numbering(student)
     result.summaries["Automatische nummering"] = (
@@ -887,6 +981,7 @@ def write_report(
                     for name, findings in result.sections.items()
                 },
                 "summaries": result.summaries,
+                "other_page_breaks": result.other_page_breaks,
                 "scoring_parts": scoring_parts,
             },
             ensure_ascii=False,
@@ -920,6 +1015,34 @@ def write_report(
             findings = result.sections.get(section, [])
             score_field = score_fields.get(section, "")
             heading = f"<h2>{html.escape(section)} {score_field}</h2>"
+            if section == "Pagina-eindes" and (
+                findings or (result.other_page_breaks and result.other_page_breaks != ("geen", "geen"))
+            ):
+                rows = "".join(
+                    "<tr><th>" + html.escape(finding.item.removeprefix(
+                        "Handmatig pagina-einde "
+                    )) + "</th><td>" + html.escape(finding.expected)
+                    + "</td><td>" + html.escape(finding.actual) + "</td></tr>"
+                    for finding in findings
+                )
+                if result.other_page_breaks and not any(
+                    finding.item == "Overige handmatige pagina-eindes"
+                    for finding in findings
+                ) and result.other_page_breaks != ("geen", "geen"):
+                    expected, actual = result.other_page_breaks
+                    rows += (
+                        "<tr><th>Overige handmatige pagina-eindes</th>"
+                        f"<td>{html.escape(expected)}</td><td>{html.escape(actual)}</td></tr>"
+                    )
+                status = (
+                    '<p class="ok">Geen verschillen gevonden.</p>' if not findings else ""
+                )
+                sections.append(
+                    f"<section>{heading}{status}<table>"
+                    "<thead><tr><th>Controle</th><th>Model</th><th>Leerling</th></tr></thead>"
+                    f"<tbody>{rows}</tbody></table></section>"
+                )
+                continue
             if not findings:
                 sections.append(
                     f"<section>{heading}"
@@ -958,20 +1081,6 @@ def write_report(
                     "</table></section>"
                 )
                 continue
-            if section == "Pagina-eindes":
-                rows = "".join(
-                    "<tr><th>" + html.escape(finding.item.removeprefix(
-                        "Handmatig pagina-einde "
-                    )) + "</th><td>" + html.escape(finding.expected)
-                    + "</td><td>" + html.escape(finding.actual) + "</td></tr>"
-                    for finding in findings
-                )
-                sections.append(
-                    f"<section>{heading}<table>"
-                    "<thead><tr><th>Controle</th><th>Model</th><th>Leerling</th></tr></thead>"
-                    f"<tbody>{rows}</tbody></table></section>"
-                )
-                continue
             duplicate_space_findings = [
                 finding for finding in findings
                 if finding.item.endswith(" — dubbele spaties")
@@ -981,7 +1090,12 @@ def write_report(
                 or finding.item.startswith("Stijldefinitie — ")
                 for finding in findings
             )
-            show_expected_actual = is_style_definition or section == GLOBAL_SCORING_PARTS[1]
+            show_expected_actual = (
+                is_style_definition or section in {
+                    GLOBAL_SCORING_PARTS[1], "Directe alinearanden",
+                    "Tabelranden", "Kop- en voetteksten",
+                }
+            )
             lines: list[str] = []
             doubles_inserted = False
             empty_paragraphs_inserted = False

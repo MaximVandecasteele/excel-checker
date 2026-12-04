@@ -22,6 +22,7 @@ class ExcelCheckerApp:
         self.root.geometry("900x820")
         self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
         self.report_server = None
+        self.report_server_folder: Path | None = None
         self.report_server_thread: threading.Thread | None = None
 
         self.reference = tk.StringVar()
@@ -198,8 +199,14 @@ class ExcelCheckerApp:
             title="Kies de map met leerlingbestanden (submappen worden meegenomen)"
         )
         if path:
+            previous = self.students.get().strip()
+            old_default = Path(previous) / "Excel_Checker_rapporten" if previous else None
+            current_output = self.output.get().strip()
             self.students.set(path)
-            if not self.output.get():
+            if not current_output or (
+                old_default is not None
+                and Path(current_output).resolve() == old_default.resolve()
+            ):
                 self.output.set(str(Path(path) / "Excel_Checker_rapporten"))
 
     def _choose_output(self) -> None:
@@ -239,7 +246,22 @@ class ExcelCheckerApp:
                 f"De werkbladen konden niet worden ingelezen:\n{exc}",
             )
             return
+        if output.is_dir() and find_html_reports(output) and not messagebox.askyesno(
+            "Bestaande rapporten",
+            "De rapportmap bevat al HTML-rapporten. Rapporten met dezelfde naam "
+            "kunnen worden overschreven, inclusief ingevulde scores. Andere bestaande "
+            "rapporten blijven in de map staan. Doorgaan?",
+        ):
+            return
+        if self.report_server is not None and not messagebox.askyesno(
+            "Rapportviewer sluiten",
+            "De huidige rapportviewer wordt gesloten om een nieuwe vergelijking te starten. "
+            "Controleer eerst of alle scores zijn opgeslagen. Doorgaan?",
+        ):
+            return
+        self._stop_report_server()
         self.run_button.configure(state="disabled")
+        self.server_button.configure(state="disabled")
         self.progress.start(12)
         self.status.set("Bestanden worden vergeleken…")
         threading.Thread(
@@ -298,27 +320,32 @@ class ExcelCheckerApp:
                 "Maak eerst de rapporten aan met ‘Start vergelijken’.",
             )
             return
-        if self.report_server is not None:
+        if self.report_server is not None and self.report_server_folder == output.resolve():
             address = f"http://127.0.0.1:{self.report_server.server_port}/"
             webbrowser.open(address)
             self.status.set(f"Rapportserver actief:\n{address}")
             return
+        if self.report_server is not None and not messagebox.askyesno(
+            "Rapportviewer wisselen",
+            "De huidige rapportviewer wordt gesloten om de nieuwe rapportmap te openen. "
+            "Controleer eerst of alle scores zijn opgeslagen. Doorgaan?",
+        ):
+            return
+        self._stop_report_server()
         try:
-            self.report_server = make_report_server(
+            server = make_report_server(
                 output,
-                on_shutdown=lambda: self.messages.put(("server_stopped", None)),
+                on_shutdown=lambda: self.messages.put(("server_stopped", server)),
             )
         except OSError as exc:
             messagebox.showerror("Server niet beschikbaar", str(exc))
             return
 
-        self.report_server_thread = threading.Thread(
-            target=self.report_server.serve_forever,
-            daemon=True,
-        )
+        self.report_server = server
+        self.report_server_folder = output.resolve()
+        self.report_server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         self.report_server_thread.start()
         address = f"http://127.0.0.1:{self.report_server.server_port}/"
-        self.server_button.configure(state="disabled")
         self.status.set(f"Rapportserver actief:\n{address}")
         if not webbrowser.open(address):
             messagebox.showinfo(
@@ -370,6 +397,7 @@ class ExcelCheckerApp:
         if kind in {"done", "error"}:
             self.progress.stop()
             self.run_button.configure(state="normal")
+            self.server_button.configure(state="normal")
         if kind == "error":
             self.status.set("Het vergelijken is niet gelukt.")
             messagebox.showerror("Fout bij vergelijken", str(payload))
@@ -402,17 +430,23 @@ class ExcelCheckerApp:
                     "python3 -m playwright install chromium",
                 )
             elif kind == "server_stopped":
-                self.report_server = None
-                self.report_server_thread = None
-                self.server_button.configure(state="normal")
-                self.status.set("Rapportserver is gestopt.")
+                if self.report_server is payload:
+                    self.report_server = None
+                    self.report_server_folder = None
+                    self.report_server_thread = None
+                    self.status.set("Rapportserver is gestopt.")
         self.root.after(100, self._poll_messages)
 
-    def _close(self) -> None:
+    def _stop_report_server(self) -> None:
         if self.report_server is not None:
             self.report_server.shutdown()
             self.report_server.server_close()
             self.report_server = None
+            self.report_server_folder = None
+            self.report_server_thread = None
+
+    def _close(self) -> None:
+        self._stop_report_server()
         self.root.destroy()
 
 
