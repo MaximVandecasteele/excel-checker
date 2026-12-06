@@ -3,11 +3,12 @@ from __future__ import annotations
 import difflib
 import hashlib
 import html
+from itertools import zip_longest
 import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
@@ -15,8 +16,378 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
 from Shared.document_workflow import review_folder
-from Word.border_checker import compare_borders, paragraph_style_border_settings, story_elements
-from Word.header_footer_checker import compare_header_footers
+
+
+_SIDES = {
+    "top": "bovenrand", "bottom": "onderrand",
+    "left": "linkerrand", "right": "rechterrand",
+    "start": "beginrand", "end": "eindrand",
+    "between": "tussenrand", "bar": "verticale rand",
+    "insideH": "horizontale binnenrand", "insideV": "verticale binnenrand",
+    "tl2br": "diagonaal linksboven-rechtsonder",
+    "tr2bl": "diagonaal rechtsboven-linksonder",
+}
+
+
+def _borders(properties: Any, tag: str) -> dict[str, tuple[str, ...]]:
+    if properties is None:
+        return {}
+    container = properties.find(qn(tag))
+    if container is None:
+        return {}
+    result = {}
+    for side in _SIDES:
+        border = container.find(qn("w:" + side))
+        if border is None:
+            continue
+        kind = border.get(qn("w:val"), "none")
+        if kind in {"none", "nil"}:
+            result[side] = ("Geen",)
+            continue
+        size = border.get(qn("w:sz"))
+        color = border.get(qn("w:color"), "auto")
+        theme = border.get(qn("w:themeColor"))
+        shade = border.get(qn("w:themeShade"))
+        tint = border.get(qn("w:themeTint"))
+        if theme:
+            color = "thema " + theme
+            if shade:
+                color += ", schaduw " + shade
+            if tint:
+                color += ", tint " + tint
+        else:
+            color = "automatisch" if color.lower() == "auto" else "#" + color.upper()
+        try:
+            thickness = f"{int(size) / 8:g} pt" if size is not None else "niet ingesteld"
+        except ValueError:
+            thickness = size
+        result[side] = (kind, color, thickness)
+    return result
+
+
+def paragraph_style_border_settings(style: Any) -> dict[str, str | None]:
+    borders = _borders(style._element.find(qn("w:pPr")), "w:pBdr")
+    return {
+        label.capitalize(): ", ".join(borders[side]) if side in borders else None
+        for side, label in _SIDES.items()
+        if side in {"top", "bottom", "left", "right", "start", "end", "between", "bar"}
+    }
+
+
+def _style_chain(style: Any) -> list[Any]:
+    chain = []
+    seen = set()
+    while style is not None and style.style_id not in seen:
+        chain.append(style)
+        seen.add(style.style_id)
+        style = style.base_style
+    return list(reversed(chain))
+
+
+def _style(document: Any, styles: dict[str, Any], style_id: str | None, style_type: Any) -> Any:
+    if style_id:
+        style = styles.get(style_id)
+        return style if style is not None and style.type == style_type else None
+    return document.styles.default(style_type)
+
+
+def story_elements(document: Any) -> dict[str, Any]:
+    stories = {"Document": document._element.body}
+    previous: dict[tuple[str, str], Any] = {}
+    for number, section in enumerate(document.sections, 1):
+        for kind, label in (("header", "Koptekst"), ("footer", "Voettekst")):
+            for variant, name in (("default", "standaard"), ("first", "eerste pagina"),
+                                  ("even", "even pagina")):
+                reference = next(
+                    (item for item in section._sectPr.findall(qn(f"w:{kind}Reference"))
+                     if item.get(qn("w:type")) == variant),
+                    None,
+                )
+                key = (kind, variant)
+                if reference is not None:
+                    previous[key] = document.part.related_parts[reference.get(qn("r:id"))].element
+                if key in previous:
+                    stories[f"Sectie {number} — {label} ({name})"] = previous[key]
+    return stories
+
+
+def _paragraph_text(paragraph: Any) -> str:
+    return " ".join("".join(element.text or "" for element in paragraph.iter(qn("w:t"))).split())
+
+
+def _pairs(reference: list[Any], student: list[Any], key: Any) -> list[tuple[Any, Any, int]]:
+    result = []
+    matcher = difflib.SequenceMatcher(
+        a=[key(element) for element in reference],
+        b=[key(element) for element in student],
+        autojunk=False,
+    )
+    for _, first, last, other_first, other_last in matcher.get_opcodes():
+        for offset, (expected, actual) in enumerate(zip_longest(
+            reference[first:last], student[other_first:other_last]
+        )):
+            result.append((expected, actual, other_first + offset + 1))
+    return result
+
+
+def _compare_borders(result: list[tuple[str, str, str]], location: str,
+                     expected: dict[str, tuple[str, ...]],
+                     actual: dict[str, tuple[str, ...]],
+                     missing: tuple[str, ...] = ("Geen",)) -> None:
+    for side, label in _SIDES.items():
+        left, right = expected.get(side, missing), actual.get(side, missing)
+        if left != right:
+            result.append((f"{location} — {label}", ", ".join(left), ", ".join(right)))
+
+
+def _table_style_rules(document: Any, styles: dict[str, Any], table: Any) -> dict[str, dict[str, tuple[str, ...]]]:
+    properties = table.find(qn("w:tblPr"))
+    style_element = properties.find(qn("w:tblStyle")) if properties is not None else None
+    style_id = style_element.get(qn("w:val")) if style_element is not None else None
+    rules: dict[str, dict[str, tuple[str, ...]]] = {}
+    for style in _style_chain(_style(document, styles, style_id, WD_STYLE_TYPE.TABLE)):
+        for container, tag in (("w:tblPr", "w:tblBorders"), ("w:tcPr", "w:tcBorders")):
+            rules.setdefault(container, {}).update(_borders(style._element.find(qn(container)), tag))
+        for conditional in style._element.findall(qn("w:tblStylePr")):
+            condition = conditional.get(qn("w:type"), "")
+            for container, tag in (("w:tblPr", "w:tblBorders"), ("w:tcPr", "w:tcBorders")):
+                key = condition + " " + container
+                rules.setdefault(key, {}).update(_borders(conditional.find(qn(container)), tag))
+    return rules
+
+
+def _table_rule_name(key: str) -> str:
+    labels = {
+        "w:tblPr": "tabel", "w:tcPr": "cel",
+        "firstRow": "eerste rij", "lastRow": "laatste rij",
+        "firstCol": "eerste kolom", "lastCol": "laatste kolom",
+        "band1Horz": "eerste horizontale band", "band2Horz": "tweede horizontale band",
+        "band1Vert": "eerste verticale band", "band2Vert": "tweede verticale band",
+        "nwCell": "cel linksboven", "neCell": "cel rechtsboven",
+        "swCell": "cel linksonder", "seCell": "cel rechtsonder",
+        "wholeTable": "volledige tabel",
+    }
+    return ", ".join(labels.get(part, part) for part in key.split())
+
+
+def _table_border_sets(table: Any) -> dict[str, dict[str, tuple[str, ...]]]:
+    sets = {"Tabel": _borders(table.find(qn("w:tblPr")), "w:tblBorders")}
+    for row_index, row in enumerate(table.findall(qn("w:tr")), 1):
+        sets[f"Rij {row_index}"] = _borders(row.find(qn("w:tblPrEx")), "w:tblBorders")
+        for cell_index, cell in enumerate(row.findall(qn("w:tc")), 1):
+            sets[f"Rij {row_index}, cel {cell_index}"] = _borders(
+                cell.find(qn("w:tcPr")), "w:tcBorders"
+            )
+    return sets
+
+
+def compare_borders(reference: Any, student: Any) -> list[tuple[str, str, str, str]]:
+    result: list[tuple[str, str, str, str]] = []
+    reference_stories = story_elements(reference)
+    student_stories = story_elements(student)
+    reference_styles = {style.style_id: style for style in reference.styles}
+    student_styles = {style.style_id: style for style in student.styles}
+    for name in dict.fromkeys([*reference_stories, *student_stories]):
+        left, right = reference_stories.get(name), student_stories.get(name)
+        left_paragraphs = list(left.iter(qn("w:p"))) if left is not None else []
+        right_paragraphs = list(right.iter(qn("w:p"))) if right is not None else []
+        for expected, actual, number in _pairs(left_paragraphs, right_paragraphs, _paragraph_text):
+            differences: list[tuple[str, str, str]] = []
+            _compare_borders(
+                differences, f"{name}, alinea {number}",
+                _borders(expected.find(qn("w:pPr")), "w:pBdr") if expected is not None else {},
+                _borders(actual.find(qn("w:pPr")), "w:pBdr") if actual is not None else {},
+                missing=("Niet ingesteld",),
+            )
+            result.extend(("Directe alinearanden", location, left_value, right_value)
+                          for location, left_value, right_value in differences)
+        left_tables = list(left.iter(qn("w:tbl"))) if left is not None else []
+        right_tables = list(right.iter(qn("w:tbl"))) if right is not None else []
+        for index, (expected, actual) in enumerate(zip_longest(left_tables, right_tables), 1):
+            left_sets = _table_border_sets(expected) if expected is not None else {}
+            right_sets = _table_border_sets(actual) if actual is not None else {}
+            left_rules = _table_style_rules(reference, reference_styles, expected) if expected is not None else {}
+            right_rules = _table_style_rules(student, student_styles, actual) if actual is not None else {}
+            differences = []
+            for key in dict.fromkeys([*left_rules, *right_rules]):
+                _compare_borders(differences, f"{name}, tabel {index}, tabelstijl {_table_rule_name(key)}",
+                                 left_rules.get(key, {}), right_rules.get(key, {}))
+            for key in dict.fromkeys([*left_sets, *right_sets]):
+                _compare_borders(differences, f"{name}, tabel {index}, {key}",
+                                 left_sets.get(key, {}), right_sets.get(key, {}))
+            result.extend(("Tabelranden", location, left_value, right_value)
+                          for location, left_value, right_value in differences)
+    return result
+
+
+def _xml_value(element: Any) -> str:
+    if element is None:
+        return "Niet ingesteld"
+
+    def convert(node: Any) -> str:
+        tag = node.tag.split("}")[-1]
+        attributes = ", ".join(
+            f"{name.split('}')[-1]}={value}"
+            for name, value in sorted(node.attrib.items())
+            if not name.split("}")[-1].startswith("rsid")
+        )
+        children = ", ".join(convert(child) for child in node)
+        values = ", ".join(value for value in (attributes, children) if value)
+        return f"{tag}({values})" if values else tag
+
+    return convert(element)
+
+
+def _fields(paragraph: Any) -> str:
+    instructions = []
+    stack: list[str] = []
+    for element in paragraph.iter():
+        if element.tag == qn("w:fldSimple"):
+            instructions.append(element.get(qn("w:instr"), ""))
+        elif element.tag == qn("w:fldChar"):
+            kind = element.get(qn("w:fldCharType"))
+            if kind == "begin":
+                stack.append("")
+            elif kind == "end" and stack:
+                instructions.append(stack.pop())
+        elif element.tag == qn("w:instrText") and stack:
+            stack[-1] += element.text or ""
+    instructions.extend(stack)
+    return "; ".join(" ".join(item.split()) for item in instructions) or "Geen"
+
+
+def _images(document: Any, story: Any) -> list[str]:
+    result = []
+    part = next((part for part in document.part.related_parts.values()
+                 if getattr(part, "element", None) is story), None)
+    if part is None:
+        return result
+    for element in story.iter():
+        for attribute in (qn("r:embed"), qn("r:link"), qn("r:id")):
+            relationship_id = element.get(attribute)
+            if not relationship_id or relationship_id not in part.rels:
+                continue
+            relationship = part.rels[relationship_id]
+            if not relationship.reltype.endswith("/image"):
+                continue
+            if relationship.is_external:
+                result.append("Externe afbeelding: " + relationship.target_ref)
+            else:
+                digest = hashlib.sha256(relationship.target_part.blob).hexdigest()
+                result.append("Afbeelding SHA-256: " + digest)
+    return result
+
+
+def _image_layouts(story: Any) -> list[str]:
+    layouts = []
+    for element in story.iter():
+        if element.tag not in {qn("w:drawing"), qn("w:pict")}:
+            continue
+        parts = [
+            _xml_value(child)
+            for child in element.iter()
+            if child.tag.split("}")[-1] in {
+                "extent", "positionH", "positionV", "wrapNone",
+                "wrapSquare", "wrapTight", "wrapThrough", "wrapTopAndBottom",
+            }
+        ]
+        layouts.append(", ".join(parts) or "Niet ingesteld")
+    return layouts
+
+
+def compare_header_footers(
+    reference: Any, student: Any,
+    style_settings: Callable[[Any], dict[str, Any]],
+    style_name: Callable[[Any], str],
+) -> list[tuple[str, str, str]]:
+    result: list[tuple[str, str, str]] = []
+    left_stories, right_stories = story_elements(reference), story_elements(student)
+    for name in dict.fromkeys([*left_stories, *right_stories]):
+        if name == "Document":
+            continue
+        left, right = left_stories.get(name), right_stories.get(name)
+        left_paragraphs = list(left.iter(qn("w:p"))) if left is not None else []
+        right_paragraphs = list(right.iter(qn("w:p"))) if right is not None else []
+        left_text = [Paragraph(element, reference).text for element in left_paragraphs]
+        right_text = [Paragraph(element, student).text for element in right_paragraphs]
+        matcher = difflib.SequenceMatcher(a=left_text, b=right_text, autojunk=False)
+
+        def add(location: str, expected: Any, actual: Any) -> None:
+            if expected != actual:
+                result.append((location, str(expected), str(actual)))
+
+        for _, first, last, other_first, other_last in matcher.get_opcodes():
+            for offset, (expected, actual) in enumerate(zip_longest(
+                left_paragraphs[first:last], right_paragraphs[other_first:other_last]
+            )):
+                location = f"{name}, alinea {other_first + offset + 1}"
+                if expected is None or actual is None:
+                    add(location, "aanwezig" if expected is not None else "ontbreekt",
+                        "aanwezig" if actual is not None else "ontbreekt")
+                    continue
+                left_paragraph = Paragraph(expected, reference)
+                right_paragraph = Paragraph(actual, student)
+                add(location + " — tekst", left_paragraph.text, right_paragraph.text)
+                add(location + " — velden", _fields(expected), _fields(actual))
+                add(location + " — alineastijl", style_name(left_paragraph.style),
+                    style_name(right_paragraph.style))
+                left_settings = style_settings(left_paragraph.style)
+                right_settings = style_settings(right_paragraph.style)
+                for setting in dict.fromkeys([*left_settings, *right_settings]):
+                    add(location + " — stijl: " + setting,
+                        left_settings.get(setting), right_settings.get(setting))
+                for label, tag in (
+                    ("uitlijning", "w:jc"), ("inspringing", "w:ind"),
+                    ("afstand", "w:spacing"), ("tabstops", "w:tabs"),
+                    ("alineaopmaak", "w:rPr"),
+                ):
+                    left_ppr, right_ppr = expected.find(qn("w:pPr")), actual.find(qn("w:pPr"))
+                    add(location + " — " + label,
+                        _xml_value(left_ppr.find(qn(tag)) if left_ppr is not None else None),
+                        _xml_value(right_ppr.find(qn(tag)) if right_ppr is not None else None))
+                def characters(paragraph: Paragraph) -> tuple[str, list[Any]]:
+                    text = ""
+                    runs = []
+                    for run in paragraph.runs:
+                        text += run.text
+                        runs.extend([run] * len(run.text))
+                    return text, runs
+
+                left_run_text, left_runs = characters(left_paragraph)
+                right_run_text, right_runs = characters(right_paragraph)
+                run_matcher = difflib.SequenceMatcher(
+                    a=left_run_text, b=right_run_text, autojunk=False
+                )
+                compared_runs: set[tuple[int, int]] = set()
+                for _, start, end, other_start, other_end in run_matcher.get_opcodes():
+                    for left_run, right_run in zip(
+                        left_runs[start:end], right_runs[other_start:other_end]
+                    ):
+                        pair = (id(left_run), id(right_run))
+                        if pair in compared_runs:
+                            continue
+                        compared_runs.add(pair)
+                        prefix = f"{location}, tekstdeel {other_start + 1}"
+                        add(prefix + " — tekenopmaak",
+                            _xml_value(left_run._r.rPr), _xml_value(right_run._r.rPr))
+                        add(prefix + " — tekenstijl",
+                            style_name(left_run.style), style_name(right_run.style))
+                        left_run_settings = style_settings(left_run.style)
+                        right_run_settings = style_settings(right_run.style)
+                        for setting in dict.fromkeys([*left_run_settings, *right_run_settings]):
+                            add(prefix + " — tekenstijl: " + setting,
+                                left_run_settings.get(setting), right_run_settings.get(setting))
+
+        left_images = _images(reference, left) if left is not None else []
+        right_images = _images(student, right) if right is not None else []
+        for index, (expected, actual) in enumerate(zip_longest(left_images, right_images), 1):
+            add(f"{name}, afbeelding {index}", expected or "Geen", actual or "Geen")
+        left_layouts = _image_layouts(left) if left is not None else []
+        right_layouts = _image_layouts(right) if right is not None else []
+        for index, (expected, actual) in enumerate(zip_longest(left_layouts, right_layouts), 1):
+            if expected is not None and actual is not None:
+                add(f"{name}, afbeelding {index} — positie en afmetingen", expected, actual)
+    return result
 
 
 GLOBAL_SCORING_PARTS = (
