@@ -1563,9 +1563,24 @@ main.grading>.score-total{{font-weight:700}} mark{{background:#ffdf80}}
 {score_section}{detail}
 <script>
 (() => {{
+ const grading = document.querySelector(".grading");
+ if (!grading) return;
+
+ const scoreRevision = grading.dataset.scoreRevision;
+ const reportFile = grading.dataset.scoreFile;
+ const storageKey = "word-checker-score:" + reportFile + ":" + scoreRevision;
  const fields = [...document.querySelectorAll('[data-score-field="earned"]')];
  const total = document.getElementById("score-total");
  const status = document.getElementById("score-status");
+ const localServer =
+   location.protocol === "http:" &&
+   ["127.0.0.1", "localhost", "::1"].includes(location.hostname) &&
+   Boolean(reportFile);
+ let serverReady = false;
+ let saveTimer = null;
+ let pendingSave = Promise.resolve();
+ let serverLoad = Promise.resolve();
+
  function update() {{
    let sum = 0, complete = true;
    fields.forEach(field => {{
@@ -1576,9 +1591,110 @@ main.grading>.score-total{{font-weight:700}} mark{{background:#ffdf80}}
    }});
    if (total) total.value = String(sum);
    if (status) status.textContent = complete ? "Alle scores zijn ingevuld." : "Niet ingevulde scores tellen als 0.";
+
+   if (localServer) {{
+     if (serverReady) {{
+       clearTimeout(saveTimer);
+       saveTimer = setTimeout(() => {{
+         pendingSave = saveScoresToServer();
+       }}, 250);
+     }} else {{
+       status.textContent = "Scores laden…";
+     }}
+   }} else if (grading.dataset.scoresEmbedded !== "true") {{
+     try {{
+       localStorage.setItem(storageKey, JSON.stringify(fields.map(field => field.value)));
+     }} catch (error) {{
+       status.textContent = "Opslaan in deze browser is niet beschikbaar: " + error.message;
+     }}
+   }}
  }}
+
+ async function saveScoresToServer() {{
+   try {{
+     const response = await fetch(
+       "/api/scores/" + encodeURIComponent(reportFile),
+       {{
+         method: "POST",
+         headers: {{ "Content-Type": "application/json" }},
+         body: JSON.stringify({{
+           scores: fields.map(field => field.value),
+           revision: scoreRevision
+         }})
+       }}
+     );
+     if (!response.ok) throw new Error("Opslaan mislukt (HTTP " + response.status + ").");
+     if (status) status.textContent = "Scores automatisch opgeslagen op deze computer.";
+     return true;
+   }} catch (error) {{
+     if (status) status.textContent = "Scores opslaan is niet gelukt: " + error.message;
+     return false;
+   }}
+ }}
+
+ async function loadScoresFromServer() {{
+   try {{
+     const response = await fetch(
+       "/api/scores/" + encodeURIComponent(reportFile),
+       {{ cache: "no-store" }}
+     );
+     if (!response.ok) throw new Error("Scores laden mislukt (HTTP " + response.status + ").");
+     const saved = await response.json();
+     if (!Array.isArray(saved.scores)) throw new Error("Opgeslagen scores hebben een ongeldig formaat.");
+     if (saved.scores.length === fields.length) {{
+       fields.forEach((field, index) => {{
+         const keepAutoAward =
+           field.dataset.autoAward === "true" && saved.scores[index] === "";
+         if (typeof saved.scores[index] === "string" && !keepAutoAward) {{
+           field.value = saved.scores[index];
+         }}
+       }});
+     }} else if (saved.scores.length !== 0) {{
+       throw new Error("Opgeslagen scores komen niet overeen met dit rapport.");
+     }}
+     serverReady = true;
+     update();
+   }} catch (error) {{
+     if (status) status.textContent = "Scores laden is niet gelukt: " + error.message;
+   }}
+ }}
+
+ async function loadScoresFromBrowser() {{
+   try {{
+     const saved = localStorage.getItem(storageKey);
+     if (saved === null) return;
+     const values = JSON.parse(saved);
+     if (!Array.isArray(values) || values.length !== fields.length) {{
+       throw new Error("Opgeslagen scores komen niet overeen met dit rapport.");
+     }}
+     fields.forEach((field, index) => {{
+       const keepAutoAward =
+         field.dataset.autoAward === "true" && values[index] === "";
+       if (typeof values[index] === "string" && !keepAutoAward) {{
+         field.value = values[index];
+       }}
+     }});
+   }} catch (error) {{
+     if (status) status.textContent = "Scores laden is niet gelukt: " + error.message;
+   }}
+ }}
+
+ document.querySelectorAll(".report-navigation a").forEach(link => {{
+   link.addEventListener("click", async event => {{
+     if (!localServer) return;
+     event.preventDefault();
+     clearTimeout(saveTimer);
+     await serverLoad;
+     if (!serverReady) return;
+     await pendingSave;
+     if (await saveScoresToServer()) window.location.assign(link.href);
+   }});
+ }});
+
  fields.forEach(field => field.addEventListener("input", update));
  update();
+ if (localServer) serverLoad = loadScoresFromServer();
+ else if (grading.dataset.scoresEmbedded !== "true") loadScoresFromBrowser();
 }})();
 </script></html>"""
     output_path.write_text(document, encoding="utf-8")

@@ -2423,6 +2423,8 @@ th{{background:#f1f3f4}}code{{white-space:pre-wrap;overflow-wrap:anywhere}}
     Boolean(reportFile);
   let serverReady = false;
   let saveTimer = null;
+  let pendingSave = Promise.resolve();
+  let serverLoad = Promise.resolve();
 
   const format = (value) => value.toLocaleString("nl-BE", {{
     maximumFractionDigits: 2
@@ -2459,7 +2461,9 @@ th{{background:#f1f3f4}}code{{white-space:pre-wrap;overflow-wrap:anywhere}}
     if (localServer) {{
       if (serverReady) {{
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveScoresToServer, 250);
+        saveTimer = setTimeout(() => {{
+          pendingSave = saveScoresToServer();
+        }}, 250);
       }}
       status.textContent = serverReady
         ? "Scores worden automatisch opgeslagen op deze computer."
@@ -2493,8 +2497,10 @@ th{{background:#f1f3f4}}code{{white-space:pre-wrap;overflow-wrap:anywhere}}
         throw new Error(`Opslaan mislukt (HTTP ${{response.status}}).`);
       }}
       status.textContent = "Scores automatisch opgeslagen op deze computer.";
+      return true;
     }} catch (error) {{
       status.textContent = "Scores opslaan is niet gelukt: " + error.message;
+      return false;
     }}
   }}
 
@@ -2508,6 +2514,9 @@ th{{background:#f1f3f4}}code{{white-space:pre-wrap;overflow-wrap:anywhere}}
         throw new Error(`Scores laden mislukt (HTTP ${{response.status}}).`);
       }}
       const saved = await response.json();
+      if (!Array.isArray(saved.scores)) {{
+        throw new Error("De opgeslagen scoregegevens hebben een ongeldig formaat.");
+      }}
       if (Array.isArray(saved.scores) && saved.scores.length === fields.length) {{
         fields.forEach((field, index) => {{
           const autoAwardWithEmptySavedValue =
@@ -2527,8 +2536,20 @@ th{{background:#f1f3f4}}code{{white-space:pre-wrap;overflow-wrap:anywhere}}
     }}
   }}
 
+  document.querySelectorAll(".report-navigation a").forEach((link) => {{
+    link.addEventListener("click", async (event) => {{
+      if (!localServer) return;
+      event.preventDefault();
+      clearTimeout(saveTimer);
+      await serverLoad;
+      if (!serverReady) return;
+      await pendingSave;
+      if (await saveScoresToServer()) window.location.assign(link.href);
+    }});
+  }});
+
   if (localServer) {{
-    loadScoresFromServer();
+    serverLoad = loadScoresFromServer();
   }} else if (!scoreIsEmbedded) {{
     try {{
       const saved = localStorage.getItem(storageKey);

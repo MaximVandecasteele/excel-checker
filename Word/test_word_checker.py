@@ -302,6 +302,12 @@ class WordCheckerTests(unittest.TestCase):
         ]
         self.assertIn('data-maximum="2"', cleanup_section)
         self.assertIn('data-maximum="3"', style_section)
+        self.assertIn('data-score-file="report.html"', content)
+        self.assertIn('"/api/scores/" + encodeURIComponent(reportFile)', content)
+        self.assertIn('method: "POST"', content)
+        self.assertIn('loadScoresFromServer()', content)
+        self.assertIn('document.querySelectorAll(".report-navigation a")', content)
+        self.assertIn('window.location.assign(link.href)', content)
 
     def test_title_style_hints_are_grouped_in_cleanup_report(self):
         reference = Document()
