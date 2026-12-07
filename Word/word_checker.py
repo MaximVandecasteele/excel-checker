@@ -488,6 +488,26 @@ def _style_name(style: Any) -> str:
     return style.name
 
 
+def _paragraph_uses_style_on_text(paragraph: Paragraph, style: Any) -> bool:
+    linked_style = style._element.find(qn("w:link"))
+    if linked_style is None:
+        return False
+    linked_style_id = linked_style.get(qn("w:val"))
+    if not linked_style_id:
+        return False
+
+    text_runs = []
+    for run in paragraph._p.iter(qn("w:r")):
+        if not any(text.text for text in run.iter(qn("w:t"))):
+            continue
+        properties = run.find(qn("w:rPr"))
+        run_style = properties.find(qn("w:rStyle")) if properties is not None else None
+        text_runs.append(
+            run_style is not None and run_style.get(qn("w:val")) == linked_style_id
+        )
+    return bool(text_runs) and all(text_runs)
+
+
 def _toc_paragraph_indexes(document: Any, paragraphs: list[Paragraph]) -> set[int]:
     indexes: set[int] = set()
     field_stack: list[dict[str, Any]] = []
@@ -952,6 +972,63 @@ def _style_settings(
     return settings
 
 
+_PAGINATION_STYLE_SETTINGS = {
+    "Regels bijeenhouden": "keep_together",
+    "Met volgende alinea bijeenhouden": "keep_with_next",
+    "Pagina-einde ervoor": "page_break_before",
+    "Zwevende regels voorkomen": "widow_control",
+}
+
+_FONT_STYLE_SETTINGS = {
+    "Lettertype": "name",
+    "Grootte": "size",
+    "Vet": "bold",
+    "Cursief": "italic",
+    "Onderstrepen": "underline",
+    "Doorhalen": "strike",
+    "Hoofdletters": "all_caps",
+    "Klein kapitaal": "small_caps",
+    "Subscript": "subscript",
+    "Superscript": "superscript",
+}
+
+
+def _comparable_style_settings(style: Any) -> dict[str, Any]:
+    settings = _style_settings(style)
+    inherited_pagination_settings = tuple(
+        f" — {name}" for name in _PAGINATION_STYLE_SETTINGS
+    )
+    overridden_font_settings = tuple(
+        f" — {name}"
+        for name, attribute in _FONT_STYLE_SETTINGS.items()
+        if getattr(style.font, attribute) is not None
+    )
+    if style.font.color is not None:
+        overridden_font_settings += (" — Tekstkleur",)
+    settings = {
+        name: value for name, value in settings.items()
+        if not name.startswith("Overgenomen van ") or not (
+            name.endswith(inherited_pagination_settings)
+            or name.endswith(overridden_font_settings)
+        )
+    }
+    if style.type != WD_STYLE_TYPE.PARAGRAPH:
+        return settings
+
+    for name, attribute in _PAGINATION_STYLE_SETTINGS.items():
+        inherited_style = style
+        seen: set[str] = set()
+        value = None
+        while inherited_style is not None and inherited_style.style_id not in seen:
+            seen.add(inherited_style.style_id)
+            value = getattr(inherited_style.paragraph_format, attribute)
+            if value is not None:
+                break
+            inherited_style = inherited_style.base_style
+        settings[name] = value
+    return settings
+
+
 def _style_definitions(
     document: Any, names: list[str]
 ) -> dict[str, dict[str, Any] | None]:
@@ -959,7 +1036,7 @@ def _style_definitions(
     result: dict[str, dict[str, Any] | None] = {}
     for name in names:
         style = styles.get(name)
-        result[name] = _style_settings(style) if style is not None else None
+        result[name] = _comparable_style_settings(style) if style is not None else None
     return result
 
 
@@ -1140,7 +1217,10 @@ def compare_documents(reference_path: Path, student_path: Path) -> ComparisonRes
             _add(result, section, f"{location} — tekenverschil", expected.text, actual.text)
         expected_style = _style_name(expected.style)
         actual_style = _style_name(actual.style)
-        if expected_style != actual_style:
+        if (
+            expected_style != actual_style
+            and not _paragraph_uses_style_on_text(actual, expected.style)
+        ):
             _add(
                 result, "Stijlen op juiste alinea's",
                 f"{location} — toegepaste stijl", expected_style, actual_style,

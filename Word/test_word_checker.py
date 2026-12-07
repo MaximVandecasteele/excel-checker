@@ -209,6 +209,68 @@ class WordCheckerTests(unittest.TestCase):
             [f.item for f in result.sections["Stijl: Standaard"]],
         )
 
+    def test_pagination_checkboxes_compare_effective_style_values(self):
+        pagination_settings = {
+            "keep_together": "Regels bijeenhouden",
+            "keep_with_next": "Met volgende alinea bijeenhouden",
+            "page_break_before": "Pagina-einde ervoor",
+            "widow_control": "Zwevende regels voorkomen",
+        }
+        documents = []
+        for path, explicit in ((self.reference, False), (self.student, True)):
+            document = Document()
+            normal = document.styles["Normal"]
+            quote = document.styles["Quote"]
+            quote.base_style = normal
+            for attribute in pagination_settings:
+                setattr(normal.paragraph_format, attribute, True)
+                if explicit:
+                    setattr(quote.paragraph_format, attribute, True)
+            document.add_paragraph("Een voorbeeld.", style="Quote")
+            document.save(path)
+            documents.append(document)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertTrue(result.matches)
+
+        documents[1].styles["Quote"].paragraph_format.keep_with_next = False
+        documents[1].save(self.student)
+        result = compare_documents(self.reference, self.student)
+        finding = next(
+            finding
+            for findings in result.sections.values()
+            for finding in findings
+            if finding.item == "Stijldefinitie — Met volgende alinea bijeenhouden"
+        )
+        self.assertEqual((finding.expected, finding.actual), ("Aan", "Uit"))
+
+    def test_overridden_style_font_does_not_compare_base_font(self):
+        for path, base_font in (
+            (self.reference, "Ebrima"),
+            (self.student, "Calibri"),
+        ):
+            document = Document()
+            document.styles["Normal"].font.name = base_font
+            document.styles["Title"].font.name = "Bauhaus 93"
+            document.add_paragraph("Titel", style="Title")
+            document.save(path)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertNotIn(
+            "Stijldefinitie — Overgenomen van Standaard — Lettertype",
+            [finding.item for finding in result.sections["Stijl: Titel"]],
+        )
+
+        document = Document(self.student)
+        document.styles["Title"].font.name = "Arial"
+        document.save(self.student)
+        result = compare_documents(self.reference, self.student)
+        font_finding = next(
+            finding for finding in result.sections["Stijl: Titel"]
+            if finding.item == "Stijldefinitie — Lettertype"
+        )
+        self.assertEqual((font_finding.expected, font_finding.actual), ("Bauhaus 93", "Arial"))
+
     def test_style_lengths_accept_plain_integer_values(self):
         self.assertEqual(_format_length(0, "cm"), "0 cm")
         self.assertEqual(_format_length(12700, "pt"), "1 pt")
@@ -362,6 +424,28 @@ class WordCheckerTests(unittest.TestCase):
         self.assertEqual(result.sections["Stijlen op juiste alinea's"][0].expected, "Kop 1")
         self.assertEqual(result.sections["Stijlen op juiste alinea's"][0].actual, "Standaard")
         self.assertEqual(result.sections["Stijl: Kop 1"], [])
+
+    def test_linked_paragraph_style_on_all_text_counts_as_applied(self):
+        reference = Document()
+        reference.add_paragraph("Hoofdtitel", style="Heading 1")
+        reference.save(self.reference)
+        student = Document()
+        paragraph = student.add_paragraph(style="Normal")
+        linked_character_style = student.styles["Heading 1 Char"]
+        paragraph.add_run("Hoofd").style = linked_character_style
+        paragraph.add_run("titel").style = linked_character_style
+        student.save(self.student)
+
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(result.sections["Stijlen op juiste alinea's"], [])
+
+        student = Document()
+        paragraph = student.add_paragraph(style="Normal")
+        paragraph.add_run("Hoofd").style = student.styles["Heading 1 Char"]
+        paragraph.add_run("titel")
+        student.save(self.student)
+        result = compare_documents(self.reference, self.student)
+        self.assertEqual(len(result.sections["Stijlen op juiste alinea's"]), 1)
 
     def test_reports_page_breaks_outside_toc_and_ignores_other_numbering(self):
         reference_doc = Document()
