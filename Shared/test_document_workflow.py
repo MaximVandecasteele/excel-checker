@@ -107,10 +107,10 @@ class DocumentWorkflowTests(unittest.TestCase):
             reference = root / "model.docx"
             reference.touch()
             for name in (
-                "Test_Word1_Final.docx",
-                "Test_Word 1_Final.docx",
-                "Test_WORD1_Final.docx",
-                "Test_Word2_Final.docx",
+                "Leerling A_Test_Word1_Final.docx",
+                "Leerling B_Test_Word 1_Final.docx",
+                "Leerling C_Test_WORD1_Final.docx",
+                "Leerling D_Test_Word2_Final.docx",
             ):
                 (input_folder / name).touch()
 
@@ -128,10 +128,41 @@ class DocumentWorkflowTests(unittest.TestCase):
             self.assertEqual(
                 [path.stem for path in reports],
                 [
-                    "Test_WORD1_Final_rapport",
-                    "Test_Word1_Final_rapport",
-                    "Test_Word_1_Final_rapport",
+                    "Leerling_A_Test_Word1_Final_rapport",
+                    "Leerling_B_Test_Word_1_Final_rapport",
+                    "Leerling_C_Test_WORD1_Final_rapport",
                 ],
+            )
+
+    def test_review_folder_combines_class_match_with_test_suffix(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            input_folder = root / "students"
+            input_folder.mkdir()
+            reference = root / "model.docx"
+            reference.touch()
+            for name in (
+                "Leerling_5A_Toets 1.docx",
+                "Leerling_5B_Toets 1.docx",
+                "Leerling_5A_Toets 10.docx",
+                "Leerling_5A_Oefening.docx",
+            ):
+                (input_folder / name).touch()
+
+            reports = review_folder(
+                reference,
+                input_folder,
+                root / "reports",
+                file_extension=".docx",
+                compare=lambda _reference, student: student.name,
+                write_report=lambda result, destination: destination.write_text(result),
+                filename_suffix="Toets 1",
+                filename_contains="5 A",
+            )
+
+            self.assertEqual(
+                [path.stem for path in reports],
+                ["Leerling_5A_Toets_1_rapport"],
             )
 
     def test_review_folder_requires_a_dot_prefixed_extension(self):

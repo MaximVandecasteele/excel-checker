@@ -2589,6 +2589,7 @@ def check_folder(
     output_folder: Path,
     scoring_parts: dict[str, dict[str, float]] | None = None,
     filename_suffix: str = "",
+    class_name: str = "",
 ) -> list[Path]:
     def write_excel_report(result: ComparisonResult, report_path: Path) -> None:
         write_report(result, report_path, scoring_parts)
@@ -2601,4 +2602,6 @@ def check_folder(
         compare=compare_workbooks,
         write_report=write_excel_report,
         filename_suffix=filename_suffix,
+        filename_match="contains",
+        filename_contains=class_name,
     )

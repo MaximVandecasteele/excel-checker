@@ -784,6 +784,43 @@ class WordCheckerTests(unittest.TestCase):
         )
         self.assertEqual([path.name for path in reports], ["leerling_rapport.html"])
 
+    def test_check_folder_filters_by_class_and_test_name_anywhere(self):
+        students = self.root / "students"
+        students.mkdir()
+        for name in (
+            "5A_Inlevering_Toets 1_v2.docx",
+            "5B_Inlevering_Toets 1_v2.docx",
+            "5A_Inlevering_Toets 2_v2.docx",
+        ):
+            self._make_document(students / name)
+
+        reports = check_folder(
+            self.reference,
+            students,
+            self.root / "filtered-reports",
+            filename_suffix="Toets 1",
+            class_name="5A",
+        )
+
+        self.assertEqual(
+            [path.name for path in reports],
+            ["5A_Inlevering_Toets_1_v2_rapport.html"],
+        )
+
+        reports_without_class = check_folder(
+            self.reference,
+            students,
+            self.root / "test-name-reports",
+            filename_suffix="Toets 1",
+        )
+        self.assertEqual(
+            [path.name for path in reports_without_class],
+            [
+                "5A_Inlevering_Toets_1_v2_rapport.html",
+                "5B_Inlevering_Toets_1_v2_rapport.html",
+            ],
+        )
+
 
 def set_border(properties, container_name, side, color="FF0000", size="8", kind="single", **extra):
     container = properties.find(qn("w:" + container_name))

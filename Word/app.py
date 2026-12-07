@@ -9,6 +9,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from Shared.document_workflow import report_folder_name
 from Shared.pdf_exporter import convert_html_reports, find_html_reports
 from Shared.report_server import make_report_server
 from Word.word_checker import (
@@ -29,6 +30,9 @@ class WordCheckerApp:
         self.report_server_thread: threading.Thread | None = None
         self.reference = tk.StringVar()
         self.students = tk.StringVar()
+        self.class_name = tk.StringVar()
+        self._automatic_output: Path | None = None
+        self.class_name.trace_add("write", self._update_automatic_output)
         self.filename_suffix = tk.StringVar()
         self.output = tk.StringVar()
         self.status = tk.StringVar(value="Kies de modeloplossing en de map met leerlingbestanden.")
@@ -45,19 +49,11 @@ class WordCheckerApp:
         self._file_row(frame, "Modeloplossing (.docx)", self.reference, self._choose_reference)
         self._file_row(frame, "Map met leerlingbestanden", self.students, self._choose_students)
 
-        suffix_row = ttk.Frame(frame)
-        suffix_row.pack(fill="x", pady=6)
-        ttk.Label(suffix_row, text="Bestandsnaam bevat", width=25).pack(side="left", anchor="w")
-        ttk.Entry(suffix_row, textvariable=self.filename_suffix).pack(
-            side="left", fill="x", expand=True, padx=8,
+        self._file_filter_row(
+            frame, "Naam toets", self.filename_suffix,
+            "(.docx wordt toegevoegd)",
         )
-        ttk.Label(suffix_row, text="(.docx wordt toegevoegd)").pack(side="right")
-        ttk.Label(
-            frame,
-            text="Spaties en hoofdletters worden genegeerd. Laat leeg om alle .docx-bestanden te verwerken.",
-            wraplength=760,
-            foreground="#555",
-        ).pack(anchor="w", pady=(0, 4))
+        self._file_filter_row(frame, "Klas", self.class_name)
         self._file_row(frame, "Map voor rapporten", self.output, self._choose_output)
 
         scoring_frame = ttk.LabelFrame(frame, text="Puntenverdeling (maximum per stijl/controle)")
@@ -120,6 +116,20 @@ class WordCheckerApp:
         ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True, padx=8)
         ttk.Button(row, text="Bladeren...", command=command).pack(side="right")
 
+    @staticmethod
+    def _file_filter_row(
+        parent: ttk.Frame,
+        label: str,
+        variable: tk.StringVar,
+        suffix_note: str = "",
+    ) -> None:
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=6)
+        ttk.Label(row, text=label, width=25).pack(side="left", anchor="w")
+        ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True, padx=8)
+        if suffix_note:
+            ttk.Label(row, text=suffix_note).pack(side="right")
+
     def _choose_reference(self) -> None:
         path = filedialog.askopenfilename(
             title="Kies de modeloplossing", filetypes=[("Word-bestand", "*.docx")]
@@ -162,19 +172,46 @@ class WordCheckerApp:
         path = filedialog.askdirectory(title="Kies de map met leerlingbestanden")
         if path:
             previous = self.students.get().strip()
-            old_default = Path(previous) / "Word_Checker_rapporten" if previous else None
             current_output = self.output.get().strip()
-            self.students.set(path)
-            if not current_output or (
+            old_automatic = self._automatic_output
+            old_default = self._default_output_path(Path(previous)) if previous else None
+            use_automatic = not current_output or (
+                old_automatic is not None
+                and Path(current_output).resolve() == old_automatic.resolve()
+            ) or (
                 old_default is not None
                 and Path(current_output).resolve() == old_default.resolve()
-            ):
-                self.output.set(str(Path(path) / "Word_Checker_rapporten"))
+            )
+            self.students.set(path)
+            self._automatic_output = self._default_output_path(Path(path))
+            if use_automatic:
+                self.output.set(str(self._automatic_output))
 
     def _choose_output(self) -> None:
         path = filedialog.askdirectory(title="Kies de map voor de rapporten")
         if path:
             self.output.set(path)
+            self._automatic_output = None
+
+    def _default_output_path(self, students: Path) -> Path:
+        folder_name = report_folder_name(
+            "Word",
+            self.class_name.get(),
+            "Word_Checker_rapporten",
+        )
+        return students / folder_name
+
+    def _update_automatic_output(self, *_args: object) -> None:
+        if self._automatic_output is None:
+            return
+        current_output = self.output.get().strip()
+        if current_output and Path(current_output).resolve() != self._automatic_output.resolve():
+            return
+        students = self.students.get().strip()
+        if not students:
+            return
+        self._automatic_output = self._default_output_path(Path(students))
+        self.output.set(str(self._automatic_output))
 
     def _read_scoring_parts(self) -> dict[str, float]:
         configured: dict[str, float] = {}
@@ -241,7 +278,10 @@ class WordCheckerApp:
         self.status.set("Bestanden worden vergeleken...")
         threading.Thread(
             target=self._run_comparison,
-            args=(reference, students, output, scoring_parts, self.filename_suffix.get().strip()),
+            args=(
+                reference, students, output, scoring_parts,
+                self.filename_suffix.get().strip(), self.class_name.get().strip(),
+            ),
             daemon=True,
         ).start()
 
@@ -252,9 +292,12 @@ class WordCheckerApp:
         output: Path,
         scoring: dict[str, float],
         filename_filter: str,
+        class_name: str,
     ) -> None:
         try:
-            reports = check_folder(reference, students, output, scoring, filename_filter)
+            reports = check_folder(
+                reference, students, output, scoring, filename_filter, class_name
+            )
             self.messages.put(("done", (reports, output)))
         except Exception as exc:
             details = traceback.format_exc()

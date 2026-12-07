@@ -1786,6 +1786,7 @@ def check_folder(
     output_folder: Path,
     scoring_parts: dict[str, float] | None = None,
     filename_suffix: str = "",
+    class_name: str = "",
 ) -> list[Path]:
     return review_folder(
         reference_path,
@@ -1798,4 +1799,5 @@ def check_folder(
         ),
         filename_suffix=filename_suffix,
         filename_match="contains",
+        filename_contains=class_name,
     )

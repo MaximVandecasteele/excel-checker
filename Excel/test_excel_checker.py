@@ -86,6 +86,31 @@ class WorkbookComparisonTests(unittest.TestCase):
                     "Leerling_B_Oefeningen_hoofdstuk_rapport.html",
                 },
             )
+            matching_file = student_folder / "Leerling A_Oefeningen_hoofdstuk_v2.xlsx"
+            workbook = Workbook()
+            workbook.active["A1"] = "A"
+            workbook.save(matching_file)
+            class_reports = check_folder(
+                reference,
+                student_folder,
+                root / "klas_rapporten",
+                filename_suffix="hoofdstuk",
+                class_name="Leerling A",
+            )
+            self.assertEqual(
+                [report.name for report in class_reports],
+                ["Leerling_A_Oefeningen_hoofdstuk_v2_rapport.html"],
+            )
+            test_name_reports = check_folder(
+                reference,
+                student_folder,
+                root / "toets_rapporten",
+                filename_suffix="hoofdstuk_v2",
+            )
+            self.assertEqual(
+                {report.name for report in test_name_reports},
+                {"Leerling_A_Oefeningen_hoofdstuk_v2_rapport.html"},
+            )
 
     def test_missing_border_side_is_supported(self):
         self.assertIsNone(_side(None))

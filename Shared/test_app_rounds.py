@@ -47,6 +47,8 @@ class AppRoundsTests(unittest.TestCase):
         app.reference = Variable()
         app.students = Variable()
         app.output = Variable()
+        app.class_name = Variable()
+        app._automatic_output = None
         app.filename_suffix = Variable()
         app.status = Variable()
         app.scoring_vars = {}
@@ -73,6 +75,34 @@ class AppRoundsTests(unittest.TestCase):
                     app.output.set(str(self.root / "zelf-gekozen"))
                     app._choose_students()
                     self.assertEqual(app.output.get(), str(self.root / "zelf-gekozen"))
+
+    def test_class_name_selects_a_separate_automatic_report_folder(self):
+        for app_class, module, product in (
+            (WordCheckerApp, "Word.app", "Word"),
+            (ExcelCheckerApp, "Excel.app", "Excel"),
+        ):
+            with self.subTest(app=app_class.__name__):
+                app = self.app(app_class)
+                students = self.root / app_class.__name__
+                app.class_name.set("5A")
+                with patch(f"{module}.filedialog.askdirectory", return_value=str(students)):
+                    app._choose_students()
+                self.assertEqual(
+                    app.output.get(),
+                    str(students / f"{product}_rapporten_5A"),
+                )
+
+                app.class_name.set("5B")
+                app._update_automatic_output()
+                self.assertEqual(
+                    app.output.get(),
+                    str(students / f"{product}_rapporten_5B"),
+                )
+
+                app.output.set(str(self.root / "aangepaste_rapportmap"))
+                app.class_name.set("5C")
+                app._update_automatic_output()
+                self.assertEqual(app.output.get(), str(self.root / "aangepaste_rapportmap"))
 
     def test_two_comparisons_can_run_without_restart(self):
         for app_class, module, extension in (
